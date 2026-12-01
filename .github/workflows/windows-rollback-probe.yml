@@ -1,0 +1,29 @@
+name: Windows rollback reproduction
+on:
+  push:
+    branches: [diagnostics/1340-windows-rollback]
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        repetition: [1, 2, 3, 4]
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - run: npm ci
+      - run: node scripts/install-e2e-host.mjs 0.2.0-rc.2
+      - run: npm run test:web -- tests/web/desktop-update.e2e.ts
+        env:
+          DSHM_E2E_REQUIRED: '1'

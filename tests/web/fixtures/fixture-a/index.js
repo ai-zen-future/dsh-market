@@ -13,7 +13,8 @@
  * registered here outlive the plugin's disposal, and a probe built on one
  * reports a disabled plugin as still alive.
  */
-import { writeFileSync, rmSync, readFileSync } from 'node:fs'
+import { writeFileSync, rmSync, readFileSync, appendFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -54,19 +55,43 @@ const marker = () => join(process.env.DSH_HOME ?? '.', `e2e-${name}.alive`)
  * mean what every spec reads it as: at least one live entry.
  */
 let mounts = 0
+// Temporary diagnostic: anonymous URL identity distinguishes separately loaded
+// modules without printing the runner's paths or any URL credentials.
+const moduleId = randomUUID()
+const urlId = createHash('sha256').update(import.meta.url).digest('hex').slice(0, 16)
+let mountSerial = 0
+const record = (event, mountId = null) => {
+  try {
+    appendFileSync(`${marker()}.events.jsonl`, JSON.stringify({
+      at: Date.now(), pid: process.pid, moduleId, urlId, version,
+      event, mountId, mounts,
+    }) + '\n')
+  } catch { /* keep the diagnostic from changing the fixture's behavior */ }
+}
+record('module-evaluated')
 export function apply(ctx) {
+  record('apply')
   ctx.inject(['webServer'], (host) => {
+    record('injection-ready')
     // ctx.effect is how this host models a disposable side effect: the
     // returned function runs when the plugin is unloaded.
     host.effect(() => {
+      const mountId = ++mountSerial
       mounts += 1
       writeFileSync(marker(), version)
+      record('mount-wrote-marker', mountId)
       return () => {
         mounts -= 1
         // Only the LAST mount leaving means the plugin is gone; a file that
         // vanishes while another entry still mounts this module says nothing
         // about liveness.
-        if (mounts <= 0) rmSync(marker(), { force: true })
+        record('dispose-start', mountId)
+        if (mounts <= 0) {
+          rmSync(marker(), { force: true })
+          record('dispose-removed-marker', mountId)
+        } else {
+          record('dispose-kept-marker', mountId)
+        }
       }
     }, `${name}: e2e liveness marker`)
   })

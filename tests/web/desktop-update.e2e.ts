@@ -23,7 +23,7 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { load as loadYaml } from 'js-yaml'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest'
 import { compareVersions } from '../../src/updates.ts'
 import { dshHostVersion } from './market-build.ts'
 import { dshAvailable, launchMarketScaffold } from './scaffold.ts'
@@ -188,11 +188,43 @@ describe.skipIf(!HAS_DSH).sequential('web e2e: the official desktop branch drive
   })
 
   it.skipIf(mode === 'settings')('puts the old version back, and says so, when the new one cannot start', async () => {
+    const stages: { stage: string; at: number; marker?: string | null }[] = []
+    const point = (stage: string): void => { stages.push({ stage, at: Date.now() }) }
+    const sample = (stage: string): string | null => {
+      const marker = runningVersion()
+      stages.push({ stage, at: Date.now(), marker })
+      return marker
+    }
+    const report = async (failed: boolean): Promise<void> => {
+      // Poll only on failure, preserving the immediate regression assertion.
+      if (failed) {
+        for (let attempt = 0; attempt < 10; attempt++) {
+          try { sample(`failure+${attempt * 500}ms`) } catch { point('marker read raced with removal') }
+          await new Promise(resolve => setTimeout(resolve, 500))
+        }
+      }
+      const events = join(scaffold.home, `e2e-${A}.alive.events.jsonl`)
+      const log = await marketLog().catch(() => '')
+      // No raw market diagnostics or authentication material: select known
+      // static messages only, sufficient to establish disk rollback behavior.
+      const restoreFacts = log.split('\n').filter(line => line.includes(A))
+      console.log('[rollback-probe] ' + JSON.stringify({
+        stages,
+        diskVersion: diskVersion(),
+        previousBuildRestored: restoreFacts.some(line => line.includes('previous build restored and verified')),
+        restoredExactNpmBuild: restoreFacts.some(line => line.includes('restored npm build v1.1.5')),
+      }))
+      console.log('[rollback-fixture-events]\n' + (existsSync(events) ? readFileSync(events, 'utf8') : '(no events)'))
+    }
+    onTestFailed(() => report(true))
+    point('before-rejected-update')
     scaffold.publish(A, '1.2.0')
     const response = await post('/dsh-market/update', { name: A })
+    point('response-received')
     const body = await response.text()
     expect(response.status, body).toBeGreaterThanOrEqual(400)
     await settle()
+    point('settled')
     // Two valid updates may still be waiting for a restart. A failed third
     // update must restore the last build on disk, even in that state.
     expect(diskVersion(), body).toBe('1.1.5')
@@ -201,8 +233,9 @@ describe.skipIf(!HAS_DSH).sequential('web e2e: the official desktop branch drive
     })
     expect(journal()).not.toContain('"to": "1.2.0"')
     if (mode === 'restart') {
-      expect(runningVersion()).toBe('1.0.0')
+      expect(sample('before-restart')).toBe('1.0.0')
       await scaffold.restart()
+      point('restart-complete')
     }
     expect(await waitFor(runningVersion, value => value === '1.1.5', 'the old build running again')).toBe('1.1.5')
     // A failure with only a code is not a message (AGENTS.md): it names what
@@ -215,6 +248,7 @@ describe.skipIf(!HAS_DSH).sequential('web e2e: the official desktop branch drive
       expect(body).toContain('旧版本已经装回')
       expect(body).toContain('The old version was put back')
     }
+    await report(false)
   })
 })
 
