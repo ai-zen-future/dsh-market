@@ -912,6 +912,8 @@ function createTestbed(
 ): Testbed {
   const routes = new Map<string, Handler>()
   const loaderEntries: Testbed['loaderEntries'] = []
+  const loader = { entries: () => loaderEntries }
+  let disposed = false
   const hostPluginCalls: unknown[] = []
   const listeners = new Map<string, ((payload: unknown) => void)[]>()
   const host = {
@@ -921,7 +923,10 @@ function createTestbed(
         return () => routes.delete(route.path)
       },
     },
-    loader: { entries: () => loaderEntries },
+    get loader() {
+      if (disposed) throw new Error('cannot get required service "loader" in inactive context')
+      return loader
+    },
     plugin: (plugin: unknown) => {
       // Recorded, not asserted here: `hotMount` creates its `.dsh-market`
       // loader entry through this call, so a count of these IS the count of
@@ -941,7 +946,11 @@ function createTestbed(
   // every install assertion depend on which registry answered first —
   // and, as this suite proved once, would let a spec resolve a REAL commit
   // through a REAL proxy. Specs that care about the mirrors set it.
-  const dispose = mountMarketRoutes(host as never, { profile: 'web', region: 'global', ...config }, runtime, () => agents, activation)
+  const disposeRoutes = mountMarketRoutes(host as never, { profile: 'web', region: 'global', ...config }, runtime, () => agents, activation)
+  function dispose() {
+    disposed = true
+    return disposeRoutes()
+  }
   async function dispatch(
     method: string,
     path: string,
@@ -2613,6 +2622,47 @@ describe('install flow', () => {
     } finally {
       clearTimeout(dropTimer)
     }
+  })
+
+  it.each(['remove', 'disable', 'replay'] as const)('finishes uninstall when the host unloads the market during %s (#1491)', async stage => {
+    bed.dispose()
+    const name = '@deepseek-ai/dsh-subagent-codex'
+    const version = '0.3.0-rc.5'
+    fake.npm[name] = { latest: version, versions: { [version]: { manifest: { dsh: {} }, artifacts: ['index.js'] } } }
+    await runDshPlugin('web', ['add', name])
+    hot.groups.work = [name, 'other']
+    bed = createTestbed({}, {
+      runPlugin: async (profile, args) => {
+        const result = await runDshPlugin(profile, args)
+        if (stage === 'remove' && args[0] === 'remove') unload()
+        return result
+      },
+      probePnpm: async () => true,
+      provisionPnpm: async () => ({ ok: true }),
+      cancelActive: () => false,
+    })
+    const unload = vi.fn(bed.dispose)
+    const entry = {
+      options: { name },
+      fiber: {} as unknown,
+      update: vi.fn(async () => {
+        entry.fiber = undefined
+        if (stage === 'disable') unload()
+        // The row stays in the loader while the profile watcher catches up.
+        if (stage === 'replay') setTimeout(unload, 0)
+      }),
+    }
+    bed.loaderEntries.push(profileHmr(), entry)
+
+    const removed = await bed.dispatch('POST', '/dsh-market/uninstall', { name })
+
+    expect(removed.status, JSON.stringify(removed.json)).toBe(200)
+    expect(removed.json).toMatchObject({ ok: true, hot: stage !== 'remove', exitCode: 0 })
+    expect(unload).toHaveBeenCalledOnce()
+    expect(entry.update).toHaveBeenCalledTimes(stage === 'remove' ? 0 : 1)
+    expect(installedSpec(name)).toBeUndefined()
+    expect(existsSync(join(fake.profileDir, 'node_modules', name))).toBe(false)
+    expect(hot.groups.work).toEqual(['other'])
   })
 
   it('reports restart only when the host replay itself failed (#551)', async () => {

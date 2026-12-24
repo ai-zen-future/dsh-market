@@ -10182,14 +10182,17 @@ export function mountMarketRoutes(
               // #1191: a `link:` install leaves its junction behind on Windows, and the
               // next install of the same name then fails renaming over it.
               removeLeftoverProfileLink(config.profile, name, activeProfileDir)
-              // A host that owns the composition replays it: asking first is
-              // what keeps the market from looking for an entry it never
-              // created, and then telling the user to restart about a plugin
-              // the host has already unmounted.
-              const hostResult = hostActivation ? await hostActivation.activate() : undefined
-              hot = hostActivation ? hostResult!.ok : await hotUnmount(name)
-              if (hostResult !== undefined && !hostResult.ok) {
-                logEvent('warn', 'host-activation', `${name}: ${hostResult.error}`)
+              // A profile replay can dispose this market at any await (#1491).
+              // Stop using its services then, but finish the on-disk cleanup
+              // and keep the result of any live removal already confirmed.
+              if (!disposed) {
+                if (hostActivation) {
+                  const hostResult = await hostActivation.activate()
+                  hot = hostResult.ok
+                  if (!hostResult.ok) logEvent('warn', 'host-activation', `${name}: ${hostResult.error}`)
+                } else {
+                  hot = await hotUnmount(name)
+                }
               }
               // Bundle-layer plugins never hot-mount, but their loader entry
               // is still LIVE in this process — after the remove deleted the
@@ -10198,19 +10201,15 @@ export function mountMarketRoutes(
               // @1123762794). Live-disable the entry so the refresh composes
               // without it; after a real restart the entry is gone anyway.
               //
-              // Both run, unconditionally. This used to short-circuit on the
-              // hot unmount, which is right only while a package has ONE
-              // activation source — a package that is both hot-mounted AND
-              // reachable through the bundle layer got half its cleanup, and
-              // the surviving half is exactly the 404-on-refresh wedge above
-              // (#213). setEntryDisabled just scans entries by name and
-              // returns false when none match, so calling it after a
-              // successful unmount costs a lookup and nothing else.
+              // While the context is active, check the bundle layer even
+              // after a successful hot unmount. A package can be active
+              // through both, and leaving either one live breaks refresh
+              // (#213). setEntryDisabled returns false when none match.
               //
               // The same reasoning holds when the HOST reported success: it
               // owns the entry it created, the market owns whatever entry it
               // can still see, and neither is evidence about the other.
-              const entryDisabled = await themes.setEntryDisabled(name, true)
+              const entryDisabled = !disposed && await themes.setEntryDisabled(name, true)
               hot = hot || entryDisabled
               if (heldNativeAddon && hot) {
                 logEvent('info', 'uninstall', `${name} ships or depends on a native addon, which this process cannot release — reporting the uninstall as needing a restart`)
@@ -10231,7 +10230,7 @@ export function mountMarketRoutes(
               // its write-finish debounce lets an immediate reinstall coalesce
               // the remove+add into a no-op, leaving the disabled entry behind
               // and preventing the reinstalled version from loading (#1317).
-              if (!hostActivation) {
+              if (!hostActivation && !disposed) {
                 const ownedSet = new Set(ownedRows)
                 const hasHostLoaderEntry = (): boolean => [...host.loader.entries()].some(entry => {
                   const id = loaderEntryId(entry)
@@ -10246,7 +10245,7 @@ export function mountMarketRoutes(
                   : 0
                 if (replayWaitMs > 0) {
                   const waitUntil = Date.now() + replayWaitMs
-                  while (hasHostLoaderEntry() && Date.now() < waitUntil && !disposed) {
+                  while (!disposed && Date.now() < waitUntil && hasHostLoaderEntry()) {
                     await new Promise(resolve => setTimeout(resolve, 250))
                   }
                 }
